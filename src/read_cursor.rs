@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering, fence};
 
 use alloc;
 use consume::CONSUME;
-use countedindex::{CountedIndex, Index, past, Transaction};
+use countedindex::{CountedIndex, Index, past, rm_tag, Transaction};
 use maybe_acquire::{MAYBE_ACQUIRE, maybe_acquire_fence};
 use memory::MemoryManager;
 
@@ -25,16 +25,15 @@ struct ReaderMeta {
 #[derive(Clone)]
 pub struct Reader {
     state: Cell<ReaderState>,
+    local_pos: Cell<usize>,
+    mask: usize,
     pos: *const ReaderPos,
     meta: *const ReaderMeta,
 }
 
-/// This represents the reader attempt at loading a transaction
-/// It behaves similarly to a Transaction but has logic for single/multi
-/// readers
+/// This represents a multi-consumer reader attempt at loading a transaction
 pub struct ReadAttempt<'a> {
     linked: Transaction<'a>,
-    state: ReaderState,
 }
 
 /// This holds the set of readers currently active.
@@ -57,55 +56,56 @@ impl<'a> ReadAttempt<'a> {
 
     #[inline(always)]
     pub fn commit_attempt(self, by: Index, ord: Ordering) -> Option<ReadAttempt<'a>> {
-        match self.state {
-            ReaderState::Single => {
-                self.linked.commit_direct(by, ord);
-                None
-            }
-            ReaderState::Multi => {
-                match self.linked.commit(by, ord) {
-                    Some(transaction) => {
-                        Some(ReadAttempt {
-                                 linked: transaction,
-                                 state: ReaderState::Multi,
-                             })
-                    }
-                    None => None,
-                }
-            }
+        match self.linked.commit(by, ord) {
+            Some(transaction) => Some(ReadAttempt { linked: transaction }),
+            None => None,
         }
     }
 
     #[inline(always)]
     pub fn reload(self) -> ReadAttempt<'a> {
-        ReadAttempt {
-            linked: self.linked.reload(),
-            state: self.state,
-        }
-    }
-
-    #[inline(always)]
-    pub fn commit_direct(self, by: Index, ord: Ordering) {
-        self.linked.commit_direct(by, ord);
+        ReadAttempt { linked: self.linked.reload() }
     }
 }
 
 impl Reader {
-    /// Could this be done in a more compiler-friendly way
     #[inline(always)]
-    pub fn load_attempt(&self, ord: Ordering) -> ReadAttempt {
-        if self.state.get() == ReaderState::Multi {
-            if unsafe { (*self.meta).num_consumers.load(Ordering::Relaxed) } == 1 {
-                fence(Ordering::Acquire);
-                self.state.set(ReaderState::Single);
-            }
+    pub fn is_single_state(&self) -> bool {
+        self.state.get() == ReaderState::Single
+    }
+
+    #[inline(always)]
+    pub fn try_downgrade_to_single(&self) -> bool {
+        if self.state.get() == ReaderState::Single {
+            return true;
         }
+        if unsafe { (*self.meta).num_consumers.load(Ordering::Relaxed) } == 1 {
+            fence(Ordering::Acquire);
+            self.local_pos.set(unsafe { (*self.pos).pos_data.load_raw(Ordering::Relaxed) });
+            self.state.set(ReaderState::Single);
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub fn load_single_pos(&self) -> (isize, usize) {
+        let pos = self.local_pos.get();
+        ((pos & self.mask) as isize, pos)
+    }
+
+    #[inline(always)]
+    pub fn commit_single_pos(&self, pos: usize, ord: Ordering) {
+        let next = rm_tag(pos.wrapping_add(1));
+        self.local_pos.set(next);
         unsafe {
-            ReadAttempt {
-                linked: (*self.pos).pos_data.load_transaction(ord),
-                state: self.state.get(),
-            }
+            (*self.pos).pos_data.store_raw(next, ord);
         }
+    }
+
+    #[inline(always)]
+    pub fn load_attempt_multi(&self, ord: Ordering) -> ReadAttempt {
+        unsafe { ReadAttempt { linked: (*self.pos).pos_data.load_transaction(ord) } }
     }
 
     #[inline(always)]
@@ -128,11 +128,6 @@ impl Reader {
     pub fn get_consumers(&self) -> usize {
         unsafe { (*self.meta).num_consumers.load(Ordering::Relaxed) }
     }
-
-    #[inline(always)]
-    pub fn is_single(&self) -> bool {
-        self.get_consumers() == 1
-    }
 }
 
 impl ReaderGroup {
@@ -150,6 +145,8 @@ impl ReaderGroup {
         ptr::write(new_meta, ReaderMeta { num_consumers: AtomicUsize::new(1) });
         let new_reader = Reader {
             state: Cell::new(ReaderState::Single),
+            local_pos: Cell::new(raw),
+            mask: (wrap - 1) as usize,
             pos: new_pos,
             meta: new_meta as *const ReaderMeta,
         };

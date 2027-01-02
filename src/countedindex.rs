@@ -96,8 +96,25 @@ impl CountedIndex {
         }
     }
 
+    #[inline(always)]
     pub fn wrap_at(&self) -> Index {
         self.mask as Index + 1
+    }
+
+    #[inline(always)]
+    pub fn mask(&self) -> usize {
+        self.mask
+    }
+
+    #[inline(always)]
+    pub fn store_raw(&self, val: usize, ord: Ordering) {
+        self.val.store(val, ord);
+    }
+
+    #[inline(always)]
+    pub fn matches_previous_raw(loaded_vals: usize, mask: usize, val: usize) -> bool {
+        let wrap = mask.wrapping_add(1);
+        rm_tag(loaded_vals.wrapping_sub(wrap)) == val
     }
 
     #[allow(dead_code)]

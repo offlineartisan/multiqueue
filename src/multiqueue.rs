@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, fence};
 use std::sync::atomic::Ordering::*;
 use std::sync::mpsc::{TrySendError, TryRecvError, RecvError};
 use std::thread::yield_now;
@@ -37,6 +37,7 @@ pub trait QueueRW<T> {
     fn inc_ref(&AtomicUsize);
     fn dec_ref(&AtomicUsize);
     fn check_ref(&AtomicUsize) -> bool;
+    fn needs_ref_check() -> bool;
     fn do_drop() -> bool;
     unsafe fn get_val(&mut T) -> T;
     fn forget_val(T);
@@ -65,6 +66,11 @@ impl<T: Clone> QueueRW<T> for BCast<T> {
     #[inline(always)]
     fn check_ref(r: &AtomicUsize) -> bool {
         r.load(Relaxed) == 0
+    }
+
+    #[inline(always)]
+    fn needs_ref_check() -> bool {
+        true
     }
 
     #[inline(always)]
@@ -102,6 +108,11 @@ impl<T> QueueRW<T> for MPMC<T> {
     }
 
     #[inline(always)]
+    fn needs_ref_check() -> bool {
+        false
+    }
+
+    #[inline(always)]
     fn do_drop() -> bool {
         false
     }
@@ -122,7 +133,7 @@ impl<T> QueueRW<T> for MPMC<T> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum QueueState {
     Uni,
     Multi,
@@ -163,6 +174,7 @@ pub struct MultiQueue<RW: QueueRW<T>, T> {
     capacity: isize,
     pub waiter: Arc<Wait>,
     needs_notify: bool,
+    has_multi_consumer: AtomicBool,
     mk: PhantomData<RW>,
     d3: [u8; 64],
 
@@ -174,6 +186,9 @@ pub struct InnerSend<RW: QueueRW<T>, T> {
     queue: Arc<MultiQueue<RW, T>>,
     token: *const MemToken,
     state: Cell<QueueState>,
+    local_head: Cell<usize>,
+    local_tail: Cell<usize>,
+    mask: usize,
 }
 
 pub struct InnerRecv<RW: QueueRW<T>, T> {
@@ -251,6 +266,7 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
             capacity: capacity as isize,
             waiter: wait,
             needs_notify: needs_notify,
+            has_multi_consumer: AtomicBool::new(false),
             mk: PhantomData,
             d3: unsafe { mem::uninitialized() },
 
@@ -261,10 +277,14 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
 
         let qarc = Arc::new(queue);
 
+        let mask = qarc.head.mask();
         let mwriter = InnerSend {
             queue: qarc.clone(),
             state: Cell::new(QueueState::Uni),
             token: qarc.manager.get_token(),
+            local_head: Cell::new(0),
+            local_tail: Cell::new(0),
+            mask: mask,
         };
 
         let mreader = InnerRecv {
@@ -291,24 +311,24 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
                     }
                 }
                 let write_cell = &mut *self.data.offset(chead);
-                let ref_cell = &*self.refs.offset(chead);
-                if !RW::check_ref(&ref_cell.refcnt) {
-                    return Err(TrySendError::Full(val));
+                if RW::needs_ref_check() && self.has_multi_consumer.load(Relaxed) {
+                    let ref_cell = &*self.refs.offset(chead);
+                    if !RW::check_ref(&ref_cell.refcnt) {
+                        return Err(TrySendError::Full(val));
+                    }
                 }
                 fence(Acquire);
 
                 match transaction.commit(1, Relaxed) {
                     Some(new_transaction) => transaction = new_transaction,
                     None => {
-                        let current_tag = write_cell.wraps.load(Relaxed);
-
-                        // This will delay the dropping of the exsisting item until
-                        // after the write is done. This will have a marginal effect on
-                        // throughput in most cases but will really help latency.
-                        // Hopefully the compiler is smart enough to get rid of this
-                        // when there's no drop
-                        let _possible_drop = if RW::do_drop() && !is_tagged(current_tag) {
-                            Some(ptr::read(&write_cell.val))
+                        let _possible_drop = if RW::do_drop() && mem::needs_drop::<T>() {
+                            let current_tag = write_cell.wraps.load(Relaxed);
+                            if !is_tagged(current_tag) {
+                                Some(ptr::read(&write_cell.val))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
@@ -321,74 +341,113 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
         }
     }
 
-    pub fn try_send_single(&self, val: T) -> Result<(), TrySendError<T>> {
-        let transaction = self.head.load_transaction(Relaxed);
-        let (chead, wrap_valid_tag) = transaction.get();
+    #[inline(always)]
+    pub fn try_send_single_cached(&self,
+                                  val: T,
+                                  local_head: &Cell<usize>,
+                                  local_tail: &Cell<usize>,
+                                  mask: usize)
+                                  -> Result<(), TrySendError<T>> {
+        let head = local_head.get();
+        let chead = (head & mask) as isize;
         unsafe {
-            let tail_cache = self.tail_cache.load(Relaxed);
-            if transaction.matches_previous(tail_cache) {
-                let new_tail = self.reload_tail_single(wrap_valid_tag);
-                if transaction.matches_previous(new_tail) {
+            let tail_cache = local_tail.get();
+            if CountedIndex::matches_previous_raw(head, mask, tail_cache) {
+                let new_tail = self.reload_tail_single(head);
+                local_tail.set(new_tail);
+                if CountedIndex::matches_previous_raw(head, mask, new_tail) {
                     return Err(TrySendError::Full(val));
                 }
             }
             let write_cell = &mut *self.data.offset(chead);
-            let ref_cell = &*self.refs.offset(chead);
-            if !RW::check_ref(&ref_cell.refcnt) {
-                return Err(TrySendError::Full(val));
+            if RW::needs_ref_check() && self.has_multi_consumer.load(Relaxed) {
+                let ref_cell = &*self.refs.offset(chead);
+                if !RW::check_ref(&ref_cell.refcnt) {
+                    return Err(TrySendError::Full(val));
+                }
             }
             fence(Acquire);
-            transaction.commit_direct(1, Relaxed);
-            let current_tag = write_cell.wraps.load(Relaxed);
-            let _possible_drop = if RW::do_drop() && !is_tagged(current_tag) {
-                Some(ptr::read(&write_cell.val))
+            local_head.set(rm_tag(head.wrapping_add(1)));
+            let _possible_drop = if RW::do_drop() && mem::needs_drop::<T>() {
+                let current_tag = write_cell.wraps.load(Relaxed);
+                if !is_tagged(current_tag) {
+                    Some(ptr::read(&write_cell.val))
+                } else {
+                    None
+                }
             } else {
                 None
             };
             ptr::write(&mut write_cell.val, val);
-            write_cell.wraps.store(wrap_valid_tag, Release);
+            write_cell.wraps.store(head, Release);
             Ok(())
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn check_empty_or_disconnected(&self,
+                                   wraps: &AtomicUsize,
+                                   wrap_valid_tag: usize)
+                                   -> (*const AtomicUsize, TryRecvError) {
+        if self.writers.load(Relaxed) == 0 {
+            fence(Acquire);
+            if rm_tag(wraps.load(Acquire)) != wrap_valid_tag {
+                return (ptr::null(), TryRecvError::Disconnected);
+            }
+        }
+        (wraps, TryRecvError::Empty)
+    }
+
+    #[inline(always)]
     pub fn try_recv(&self, reader: &Reader) -> Result<T, (*const AtomicUsize, TryRecvError)> {
-        let mut ctail_attempt = reader.load_attempt(Relaxed);
-        let is_single = reader.is_single();
+        if reader.is_single_state() {
+            self.try_recv_single(reader)
+        } else {
+            self.try_recv_multi(reader)
+        }
+    }
+
+    #[inline(always)]
+    fn try_recv_single(&self, reader: &Reader) -> Result<T, (*const AtomicUsize, TryRecvError)> {
+        let (ctail, wrap_valid_tag) = reader.load_single_pos();
+        unsafe {
+            let read_cell = &mut *self.data.offset(ctail);
+            let seen_tag = read_cell.wraps.load(DepOrd);
+            if rm_tag(seen_tag) != wrap_valid_tag {
+                return Err(self.check_empty_or_disconnected(&read_cell.wraps, wrap_valid_tag));
+            }
+            let rval = dependently_mut(seen_tag, &mut read_cell.val, |rc| RW::get_val(rc));
+            reader.commit_single_pos(wrap_valid_tag, Release);
+            Ok(rval)
+        }
+    }
+
+    #[inline(never)]
+    fn try_recv_multi(&self, reader: &Reader) -> Result<T, (*const AtomicUsize, TryRecvError)> {
+        if reader.try_downgrade_to_single() {
+            return self.try_recv_single(reader);
+        }
+        let mut ctail_attempt = reader.load_attempt_multi(Relaxed);
         unsafe {
             loop {
                 let (ctail, wrap_valid_tag) = ctail_attempt.get();
                 let read_cell = &mut *self.data.offset(ctail);
 
-                // For any curious readers, this gnarly if block catchs a race between
-                // advancing the write index and unsubscribing from the queue. in short,
-                // Since unsubscribe happens after the read_cell is written, there's a race
-                // between the first and second if statements. Hence, a second check is required
-                // after the writer load so ensure that the the wrap_valid_tag is still wrong so
-                // we had actually seen a race. Doing it this way removes fences on the fast path
                 let seen_tag = read_cell.wraps.load(DepOrd);
                 if rm_tag(seen_tag) != wrap_valid_tag {
-                    if self.writers.load(Relaxed) == 0 {
-                        fence(Acquire);
-                        if rm_tag(read_cell.wraps.load(Acquire)) != wrap_valid_tag {
-                            return Err((ptr::null(), TryRecvError::Disconnected));
-                        }
-                    }
-                    return Err((&read_cell.wraps, TryRecvError::Empty));
+                    return Err(self.check_empty_or_disconnected(&read_cell.wraps, wrap_valid_tag));
                 }
                 let ref_cell = &*self.refs.offset(ctail);
-                if !is_single {
-                    RW::inc_ref(&ref_cell.refcnt);
-                    if reader.load_count(Relaxed) != wrap_valid_tag {
-                        RW::dec_ref(&ref_cell.refcnt);
-                        ctail_attempt = ctail_attempt.reload();
-                        continue;
-                    }
+                RW::inc_ref(&ref_cell.refcnt);
+                if reader.load_count(Relaxed) != wrap_valid_tag {
+                    RW::dec_ref(&ref_cell.refcnt);
+                    ctail_attempt = ctail_attempt.reload();
+                    continue;
                 }
                 let rval = dependently_mut(seen_tag, &mut read_cell.val, |rc| RW::get_val(rc));
                 fence(Release);
-                if !is_single {
-                    RW::dec_ref(&ref_cell.refcnt);
-                }
+                RW::dec_ref(&ref_cell.refcnt);
                 match ctail_attempt.commit_attempt(1, Relaxed) {
                     Some(new_attempt) => {
                         ctail_attempt = new_attempt;
@@ -405,24 +464,21 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
          op: F,
          reader: &Reader)
          -> Result<R, (F, *const AtomicUsize, TryRecvError)> {
-        let ctail_attempt = reader.load_attempt(Relaxed);
+        if !reader.is_single_state() {
+            reader.try_downgrade_to_single();
+        }
+        let (ctail, wrap_valid_tag) = reader.load_single_pos();
         unsafe {
-            let (ctail, wrap_valid_tag) = ctail_attempt.get();
             let read_cell = &mut *self.data.offset(ctail);
             let seen_tag = rm_tag(read_cell.wraps.load(DepOrd));
             if seen_tag != wrap_valid_tag {
-                if self.writers.load(Relaxed) == 0 {
-                    fence(Acquire);
-                    if rm_tag(read_cell.wraps.load(Acquire)) != wrap_valid_tag {
-                        return Err((op, ptr::null(), TryRecvError::Disconnected));
-                    }
-                }
-                return Err((op, &read_cell.wraps, TryRecvError::Empty));
+                let (pt, err) = self.check_empty_or_disconnected(&read_cell.wraps, wrap_valid_tag);
+                return Err((op, pt, err));
             }
             dependently_mut(seen_tag, &mut read_cell.val, |rv_ref| {
                 let rval = op(rv_ref);
                 RW::drop_in_place(rv_ref);
-                ctail_attempt.commit_direct(1, Release);
+                reader.commit_single_pos(wrap_valid_tag, Release);
                 Ok(rval)
             })
         }
@@ -468,12 +524,19 @@ impl<RW: QueueRW<T>, T> InnerSend<RW, T> {
             }
         }
         let val = match self.state.get() {
-            QueueState::Uni => self.queue.try_send_single(val),
+            QueueState::Uni => {
+                self.queue.try_send_single_cached(val, &self.local_head, &self.local_tail, self.mask)
+            }
             QueueState::Multi => {
                 if self.queue.writers.load(Relaxed) == 1 {
                     fence(Acquire);
+                    self.local_head.set(self.queue.head.load_raw(Relaxed));
+                    self.local_tail.set(self.queue.tail_cache.load(Relaxed));
                     self.state.set(QueueState::Uni);
-                    self.queue.try_send_single(val)
+                    self.queue.try_send_single_cached(val,
+                                                      &self.local_head,
+                                                      &self.local_tail,
+                                                      self.mask)
                 } else {
                     self.queue.try_send_multi(val)
                 }
@@ -531,7 +594,7 @@ impl<RW: QueueRW<T>, T> InnerRecv<RW, T> {
     }
 
     pub fn is_single(&self) -> bool {
-        self.reader.get_consumers() == 1
+        self.reader.try_downgrade_to_single()
     }
 
     #[inline(always)]
@@ -964,11 +1027,18 @@ impl Wait for FutWait {
 
 impl<RW: QueueRW<T>, T> Clone for InnerSend<RW, T> {
     fn clone(&self) -> InnerSend<RW, T> {
-        self.state.set(QueueState::Multi);
+        if self.state.get() == QueueState::Uni {
+            self.queue.head.store_raw(self.local_head.get(), Relaxed);
+            self.queue.tail_cache.store(self.local_tail.get(), Relaxed);
+            self.state.set(QueueState::Multi);
+        }
         let rval = InnerSend {
             queue: self.queue.clone(),
             state: Cell::new(QueueState::Multi),
             token: self.queue.manager.get_token(),
+            local_head: Cell::new(0),
+            local_tail: Cell::new(0),
+            mask: self.mask,
         };
         self.queue.writers.fetch_add(1, SeqCst);
         rval
@@ -977,6 +1047,7 @@ impl<RW: QueueRW<T>, T> Clone for InnerSend<RW, T> {
 
 impl<RW: QueueRW<T>, T> Clone for InnerRecv<RW, T> {
     fn clone(&self) -> InnerRecv<RW, T> {
+        self.queue.has_multi_consumer.store(true, SeqCst);
         self.reader.dup_consumer();
         InnerRecv {
             queue: self.queue.clone(),
@@ -1017,6 +1088,10 @@ impl Clone for FutWait {
 
 impl<RW: QueueRW<T>, T> Drop for InnerSend<RW, T> {
     fn drop(&mut self) {
+        if self.state.get() == QueueState::Uni {
+            self.queue.head.store_raw(self.local_head.get(), Relaxed);
+            self.queue.tail_cache.store(self.local_tail.get(), Relaxed);
+        }
         self.queue.writers.fetch_sub(1, SeqCst);
         fence(SeqCst);
         self.queue.manager.remove_token(self.token);
@@ -1032,6 +1107,9 @@ impl<RW: QueueRW<T>, T> Drop for InnerRecv<RW, T> {
 
 impl<RW: QueueRW<T>, T> Drop for MultiQueue<RW, T> {
     fn drop(&mut self) {
+        if !mem::needs_drop::<T>() {
+            return;
+        }
         if RW::do_drop() {
             // everything that's tagged shouldn't be dropped
             // otherwise, everything else is valid and waiting to be read
@@ -1111,4 +1189,122 @@ pub fn futures_multiqueue<RW: QueueRW<T>, T>(capacity: Index)
         prod_wait: prod_arc.clone(),
     };
     (ftx, rtx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone)]
+    struct DropCounter {
+        id: usize,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, SeqCst);
+        }
+    }
+
+    #[test]
+    fn test_cached_cursors_uni_multi_and_into_single() {
+        let (tx1, rx1) = MultiQueue::<MPMC<usize>, usize>::new(4);
+
+        // Phase 1: Uni producer + Single consumer across wraps
+        for i in 0..10 {
+            tx1.try_send(i).unwrap();
+            assert_eq!(rx1.try_recv().unwrap(), i);
+        }
+
+        // Phase 2: Uni -> Multi producer, Single -> Multi consumer
+        {
+            let tx2 = tx1.clone();
+            let rx2 = rx1.clone();
+            for i in 10..20 {
+                if i % 2 == 0 {
+                    tx1.try_send(i).unwrap();
+                } else {
+                    tx2.try_send(i).unwrap();
+                }
+                let got = if i % 2 == 0 {
+                    rx2.try_recv().unwrap()
+                } else {
+                    rx1.try_recv().unwrap()
+                };
+                assert_eq!(got, i);
+            }
+            // Advance via clone only, then drop clone before remaining reader downgrades
+            tx2.try_send(20).unwrap();
+            tx2.try_send(21).unwrap();
+            assert_eq!(rx2.try_recv().unwrap(), 20);
+        }
+
+        // Phase 3: Multi -> Uni producer reload and into_single / try_recv_view reload
+        assert!(rx1.is_single());
+        assert_eq!(rx1.try_recv_view(|v| *v).ok().unwrap(), 21);
+
+        tx1.try_send(22).unwrap();
+        tx1.try_send(23).unwrap();
+        assert_eq!(rx1.try_recv().unwrap(), 22);
+        assert_eq!(rx1.try_recv_view(|v| *v).ok().unwrap(), 23);
+        assert!(rx1.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_bcast_multi_consumer_gate_and_drop_counts() {
+        // Verify has_multi_consumer gate remains false for single-consumer / add_stream,
+        // flips true on clone, and preserves exact drop counts across Uni, Multi, and Drop.
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let (tx1, rx1) = MultiQueue::<BCast<DropCounter>, DropCounter>::new(4);
+            assert!(!tx1.queue.has_multi_consumer.load(Relaxed));
+
+            let rx_stream = rx1.add_stream();
+            assert!(!tx1.queue.has_multi_consumer.load(Relaxed));
+
+            // Wrap ring in Uni mode to exercise overwrite-drop in try_send_single_cached
+            for i in 0..12 {
+                tx1.try_send(DropCounter { id: i, drops: drops.clone() }).unwrap();
+                assert_eq!(rx1.try_recv().unwrap().id, i);
+                assert_eq!(rx_stream.try_recv().unwrap().id, i);
+            }
+            drop(rx_stream);
+
+            // Clone consumer -> flips has_multi_consumer true
+            let rx2 = rx1.clone();
+            assert!(tx1.queue.has_multi_consumer.load(Relaxed));
+
+            // Multi-producer overwrite-drop in try_send_multi
+            let tx2 = tx1.clone();
+            for i in 12..24 {
+                if i % 2 == 0 {
+                    tx1.try_send(DropCounter { id: i, drops: drops.clone() }).unwrap();
+                } else {
+                    tx2.try_send(DropCounter { id: i, drops: drops.clone() }).unwrap();
+                }
+                let got = if i % 2 == 0 {
+                    rx1.try_recv().unwrap()
+                } else {
+                    rx2.try_recv().unwrap()
+                };
+                assert_eq!(got.id, i);
+            }
+        }
+        // 12 sent + 24 cloned (2 streams) + 12 sent + 12 cloned = 60 instances total
+        assert_eq!(drops.load(SeqCst), 60);
+
+        // MPMC unread items dropped in MultiQueue::drop after Uni sender flush on Drop
+        let mpmc_drops = Arc::new(AtomicUsize::new(0));
+        {
+            let (tx, rx) = MultiQueue::<MPMC<DropCounter>, DropCounter>::new(4);
+            for i in 0..3 {
+                tx.try_send(DropCounter { id: i, drops: mpmc_drops.clone() }).unwrap();
+            }
+            assert_eq!(rx.try_recv().unwrap().id, 0);
+            // Leave 2 unread items in ring; drop tx (flushes local_head) then rx (runs MultiQueue::drop)
+        }
+        assert_eq!(mpmc_drops.load(SeqCst), 3);
+    }
 }

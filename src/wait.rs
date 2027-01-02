@@ -12,8 +12,8 @@
 //! let _ = broadcast_queue_with::<usize, YieldingWait>(10, YieldingWait::new());
 //! let _ = broadcast_queue_with::<usize, BlockingWait>(10, BlockingWait::new());
 //! ```
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::{AtomicUsize, fence};
 use std::thread::yield_now;
 
 use countedindex::{past, rm_tag};
@@ -65,6 +65,7 @@ pub struct YieldingWait {
 pub struct BlockingWait {
     spins_first: usize,
     spins_yield: usize,
+    waiters: AtomicUsize,
     lock: parking_lot::Mutex<bool>,
     condvar: parking_lot::Condvar,
 }
@@ -110,8 +111,18 @@ impl BlockingWait {
         BlockingWait {
             spins_first: spins_first,
             spins_yield: spins_yield,
+            waiters: AtomicUsize::new(0),
             lock: parking_lot::Mutex::new(false),
             condvar: parking_lot::Condvar::new(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_slow(&self) {
+        let _lock = self.lock.lock();
+        if self.waiters.load(Relaxed) != 0 {
+            self.condvar.notify_all();
         }
     }
 }
@@ -184,7 +195,14 @@ impl Wait for BlockingWait {
                 if check(seq, w_pos, wc) {
                     return;
                 }
+                self.waiters.fetch_add(1, Relaxed);
+                fence(SeqCst);
+                if check(seq, w_pos, wc) {
+                    self.waiters.fetch_sub(1, Relaxed);
+                    return;
+                }
                 self.condvar.wait(&mut lock);
+                self.waiters.fetch_sub(1, Relaxed);
             }
             if check(seq, w_pos, wc) {
                 return;
@@ -194,12 +212,15 @@ impl Wait for BlockingWait {
     }
 
     fn notify(&self) {
-        // I don't try and do any flag tricks here to avoid the notify
-        // since they would require a store-load fence or an rmw operation.
-        // on top of potentially doing the mutex and condition variable.
-        // The fast path here is pretty fast anyways
-        let _lock = self.lock.lock();
-        self.condvar.notify_all();
+        // Pair a SeqCst fence with the waiter's fence(SeqCst) between
+        // incrementing `waiters` and re-checking `check(seq, w_pos, wc)`.
+        // On the uncontended fast path (zero sleeping readers), this avoids
+        // taking the mutex and avoids write-contention across producers.
+        fence(SeqCst);
+        if self.waiters.load(Relaxed) == 0 {
+            return;
+        }
+        self.notify_slow();
     }
 
     fn needs_notify(&self) -> bool {
@@ -303,6 +324,48 @@ mod test {
     #[test]
     fn test_blockingwait_nospin() {
         test_waiter(BlockingWait::with_spins(0, 0));
+    }
+
+    #[test]
+    fn test_blockingwait_nospin_wakeup_and_disconnect() {
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        // 1. Direct wait/notify on a previously written slot (wraps=0, waiting for seq=1)
+        // so check() returns false and the thread genuinely parks in condvar.wait.
+        let waiter = Arc::new(BlockingWait::with_spins(0, 0));
+        let wraps = Arc::new(AtomicUsize::new(0));
+        let writers = Arc::new(AtomicUsize::new(1));
+
+        let w2 = waiter.clone();
+        let wraps2 = wraps.clone();
+        let writers2 = writers.clone();
+        let t = thread::spawn(move || {
+            w2.wait(1, &wraps2, &writers2);
+        });
+
+        while waiter.waiters.load(Ordering::Relaxed) == 0 {
+            thread::yield_now();
+        }
+        wraps.store(1, Ordering::Release);
+        waiter.notify();
+        t.join().unwrap();
+        assert_eq!(waiter.waiters.load(Ordering::Relaxed), 0);
+
+        // 2. Wakeup on writer disconnect after one full wrap so slot 0 has wraps=0
+        // and the reader parks waiting for seq=4.
+        let (tx, rx) = broadcast_queue_with::<usize, BlockingWait>(4, BlockingWait::with_spins(0, 0));
+        for i in 0..4 {
+            tx.try_send(i).unwrap();
+            assert_eq!(rx.recv().unwrap(), i);
+        }
+        let t2 = thread::spawn(move || {
+            assert!(rx.recv().is_err());
+        });
+        thread::sleep(Duration::from_millis(5));
+        drop(tx);
+        t2.join().unwrap();
     }
 
 }
